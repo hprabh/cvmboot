@@ -255,18 +255,63 @@ static void _check_vhd(const char* disk)
     buf_release(&buf);
 }
 
+/* Write the attestation measurements to a JSON file. Values are the clean
+   hex strings held in memory (never the colorized console output). */
+static void _write_measurements_json(
+    const char* path,
+    const char* roothash,
+    const char* signer,
+    const char* pcr11,
+    const char* log11)
+{
+    char json[1024];
+    int n;
+
+    n = snprintf(json, sizeof(json),
+        "{\n"
+        "  \"roothash\": \"%s\",\n"
+        "  \"signer\": \"%s\",\n"
+        "  \"pcr11\": \"%s\",\n"
+        "  \"log11\": \"%s\"\n"
+        "}\n",
+        roothash ? roothash : "",
+        signer ? signer : "",
+        pcr11 ? pcr11 : "",
+        log11 ? log11 : "");
+
+    if (n < 0 || (size_t)n >= sizeof(json))
+        ERR("failed to format measurements JSON");
+
+    if (write_file(path, json, strlen(json)) < 0)
+        ERR("failed to write measurements file: %s", path);
+
+    printf("Created measurements file: %s\n", path);
+}
+
 static void _dump_expected_pcr_and_log_contents(
     const char* disk,
-    const sig_t* sig)
+    const sig_t* sig,
+    const char* roothash,
+    const char* measurements_json)
 {
     char events_path[PATH_MAX] = "";
     char source[PATH_MAX];
+    sha256_string_t signer_str;
+    sha256_string_t pcr11_str;
+    sha256_string_t log11_str;
+
+    signer_str.buf[0] = '\0';
+    pcr11_str.buf[0] = '\0';
+    log11_str.buf[0] = '\0';
 
     if (find_gpt_entry_by_type(disk, &efi_type_guid, source, NULL) < 0)
         ERR("Cannot find EFI partition: %s", disk);
 
     if (mount(source, mntdir(), "vfat", 0, NULL) < 0)
         ERR("Failed to mount EFI directory: %s => %s", source, mntdir());
+
+    /* The signer is always available from the signature */
+    sha256_format(&signer_str, (const sha256_t*)sig->signer);
 
     /* If no events command-line argument */
     {
@@ -281,13 +326,11 @@ static void _dump_expected_pcr_and_log_contents(
     /* Use events file; else use signer*/
     if (*events_path)
     {
-        sha256_string_t signer;
         process_events_callback_data_t cbd;
 
-        sha256_format(&signer, (const sha256_t*)sig->signer);
         memset(&cbd, 0, sizeof(cbd));
 
-        if (process_events(events_path, signer.buf, &cbd) < 0)
+        if (process_events(events_path, signer_str.buf, &cbd) < 0)
             ERR("failed to process events file: %s", events_path);
 
         for (size_t i = 0; i < cbd.num_events; i++)
@@ -299,6 +342,10 @@ static void _dump_expected_pcr_and_log_contents(
 
             printf("%sLOG[%d:%s]%s\n",
                 colors_cyan, pcrnum, str.buf, colors_reset);
+
+            /* Capture the first PCR-11 log entry */
+            if (pcrnum == 11 && log11_str.buf[0] == '\0')
+                log11_str = str;
         }
 
         /* Print out all the non-zero SHA-256 PCRs */
@@ -313,6 +360,10 @@ static void _dump_expected_pcr_and_log_contents(
                 sha256_format(&str, &pcr);
                 printf("%sPCR[%zu]=%s%s\n",
                     colors_cyan, i, str.buf, colors_reset);
+
+                /* Capture PCR-11 */
+                if (i == 11)
+                    pcr11_str = str;
             }
         }
     }
@@ -325,14 +376,23 @@ static void _dump_expected_pcr_and_log_contents(
         sha256_compute(&hash, sig->signer, sizeof(sig->signer));
         sha256_format(&str, &hash);
         printf("%sLOG[%d:%s]%s\n", colors_cyan, 11, str.buf, colors_reset);
+        log11_str = str;
 
         sha256_extend(&pcr11, &hash);
         sha256_format(&str, &pcr11);
         printf("%sPCR[11]=%s%s\n", colors_cyan, str.buf, colors_reset);
+        pcr11_str = str;
     }
 
     if (umount(mntdir()) < 0)
         ERR("failed to unmount: %s", mntdir());
+
+    if (measurements_json)
+    {
+        _write_measurements_json(
+            measurements_json, roothash, signer_str.buf,
+            pcr11_str.buf, log11_str.buf);
+    }
 }
 
 static void _patch_fstab(const char* disk)
@@ -2259,7 +2319,11 @@ static void _purge_disk(
     gpt_close(gpt);
 }
 
-static void _create_cvmboot_cpio_archive(const char* disk, const char* signtool)
+static void _create_cvmboot_cpio_archive(
+    const char* disk,
+    const char* signtool,
+    const char* roothash,
+    const char* measurements_json)
 {
     buf_t buf = BUF_INITIALIZER;
     char efi_path[PATH_MAX];
@@ -2323,7 +2387,7 @@ static void _create_cvmboot_cpio_archive(const char* disk, const char* signtool)
     if (umount(mntdir()) < 0)
         ERR("failed to unmount: %s", mntdir());
 
-    _dump_expected_pcr_and_log_contents(disk, &sig);
+    _dump_expected_pcr_and_log_contents(disk, &sig, roothash, measurements_json);
 
     buf_release(&buf);
 }
@@ -2876,7 +2940,11 @@ static void _strip_disk_in_place(const char* disk)
     unlink(tmpfile);
 }
 
-void _protect_disk(const char* disk, const char* signtool, bool verify)
+void _protect_disk(
+    const char* disk,
+    const char* signtool,
+    bool verify,
+    const char* measurements_json)
 {
     sha256_t roothash;
     sha256_string_t str;
@@ -2905,7 +2973,7 @@ void _protect_disk(const char* disk, const char* signtool, bool verify)
     printf("%sroothash: %s%s\n", colors_cyan, str.buf, colors_reset);
 
     // Create the cvmboot CPIO archive on the EFI partition
-    _create_cvmboot_cpio_archive(disk, signtool);
+    _create_cvmboot_cpio_archive(disk, signtool, str.buf, measurements_json);
 
     if (verify)
         _verify_disk(disk);
@@ -3406,6 +3474,9 @@ Synopsis:\n\
 Options:\n\
     --verify\n\
         Verify the verity and thin partitions.\n\
+    --measurements-json=<path>\n\
+        Write the attestation measurements (roothash, signer, PCR[11] and\n\
+        LOG[11]) as JSON to the given file.\n\
 \n\
 Description:\n\
     The protect subcommand protects the VM disk image after it has been\n\
@@ -3426,7 +3497,8 @@ Description:\n\
     The resulting VM disk image is ready for deployment.\n\
 \n\
 \n"
-static int _subcommand_protect(int argc, const char* argv[], bool verify)
+static int _subcommand_protect(
+    int argc, const char* argv[], bool verify, const char* measurements_json)
 {
     const char* disk = NULL;
     buf_t buf = BUF_INITIALIZER;
@@ -3474,7 +3546,7 @@ static int _subcommand_protect(int argc, const char* argv[], bool verify)
     execf(&buf, "sgdisk -s %s", disk);
 
     // Create the verity partitions:
-    _protect_disk(disk, signtool_path, verify);
+    _protect_disk(disk, signtool_path, verify, measurements_json);
 
     buf_release(&buf);
 
@@ -3511,6 +3583,9 @@ Options:\n\
         Do not strip the EXT4 rootfs partition.\n\
     --force-hyperv-console\n\
         Force Hyper-V console settings in the kernel command line.\n\
+    --measurements-json=<path>\n\
+        Write the attestation measurements (roothash, signer, PCR[11] and\n\
+        LOG[11]) as JSON to the given file.\n\
 \n\
 Description:\n\
     This subcommand both prepares and protects a VM disk image. It is\n\
@@ -3531,7 +3606,8 @@ static int _subcommand_init(
     bool verify,
     bool expand_root_partition,
     bool no_strip,
-    bool force_hyperv_console)
+    bool force_hyperv_console,
+    const char* measurements_json)
 {
     const char* input_disk = NULL;
     const char* output_disk = NULL;
@@ -3634,7 +3710,7 @@ static int _subcommand_init(
     globals.disk = output_disk;
     losetup(globals.disk, globals.loop);
     disk = globals.loop;
-    _protect_disk(disk, signtool_path, verify);
+    _protect_disk(disk, signtool_path, verify, measurements_json);
 
     // Convert VHD to VHDX (if needed)
     if (output_disk == output_disk_vhd_buf)
@@ -4302,11 +4378,16 @@ int main(int argc, const char* argv[])
     else if (strcmp(subcommand, "protect") == 0)
     {
         bool verify = false;
+        const char* opt;
+        const char* measurements_json = NULL;
 
         _check_root();
 
         if (getoption(&argc, argv, "--verify", NULL, &err) == 0)
             verify = true;
+
+        if (getoption(&argc, argv, "--measurements-json", &opt, &err) == 0)
+            measurements_json = opt;
 
         /* Handle old-style private.pem/public.pem parameters */
         if (argc == 5)
@@ -4319,7 +4400,7 @@ int main(int argc, const char* argv[])
             }
         }
 
-        return _subcommand_protect(argc, argv, verify);
+        return _subcommand_protect(argc, argv, verify, measurements_json);
     }
     else if (strcmp(subcommand, "init") == 0)
     {
@@ -4335,6 +4416,7 @@ int main(int argc, const char* argv[])
         bool expand_root_partition = false;
         bool no_strip = false;
         bool force_hyperv_console = false;
+        const char* measurements_json = NULL;
 
         memset(&user, 0, sizeof(user));
         memset(&hostname, 0, sizeof(hostname));
@@ -4342,6 +4424,9 @@ int main(int argc, const char* argv[])
 
         if (getoption(&argc, argv, "--delta", NULL, &err) == 0)
             delta = true;
+
+        if (getoption(&argc, argv, "--measurements-json", &opt, &err) == 0)
+            measurements_json = opt;
 
         if (getoption(&argc, argv, "--skip-resolv-conf", NULL, &err) == 0)
             skip_resolv_conf = true;
@@ -4396,7 +4481,8 @@ int main(int argc, const char* argv[])
 
         return _subcommand_init(argc, argv, &user, &hostname, events, delta,
             skip_resolv_conf, use_resource_disk, use_thin_provisioning,
-            verify, expand_root_partition, no_strip, force_hyperv_console);
+            verify, expand_root_partition, no_strip, force_hyperv_console,
+            measurements_json);
     }
     else if (strcmp(subcommand, "state") == 0)
     {
